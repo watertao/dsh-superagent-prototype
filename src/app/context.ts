@@ -1,6 +1,5 @@
 /** Built-in prompt sections, role policies, and transcript projections for orchestrator and worker Sessions. */
 import { bundledSkills, promptFile } from './skill-files.ts'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
 export { textPage } from './cards.ts'
 
 /** Built-in host-delivery and tool-usage rules shared by all Sessions; a team may override them (`builtInParts`). */
@@ -25,9 +24,39 @@ export const handoffPolicy = (role: 'orchestrator' | 'worker'): string => `${han
 
 export const autoMergeThreshold = (lines: number): string => `it changes fewer than ${lines} lines (additions plus deletions);`
 
-/** Retains message content while omitting streamed chunks, usage accounting, and reasoning blocks. */
-export function transcriptEntry(event: SessionEvent) {
+/** The fields one durable event contributes to a transcript, in either the Session event union or the history wire form. */
+export interface TranscriptEvent {
+  readonly type: string
+  readonly data: unknown
+}
+
+/** One rendered message block; other block kinds degrade to their tag. */
+interface TranscriptBlock {
+  readonly type: string
+  readonly text?: string
+}
+
+/** Read one JSON object, or undefined for every other value. */
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+
+/** Whether a value is a message block the transcript can render. */
+function isTranscriptBlock(value: unknown): value is TranscriptBlock {
+  const block = recordOf(value)
+  return block !== undefined && typeof block.type === 'string'
+}
+
+/**
+ * Retains message content while omitting streamed chunks, usage accounting, and reasoning blocks.
+ * @param event - committed event, in the Session union or the history API's wire form.
+ * @returns the message-bearing transcript entry, or undefined for every other event.
+ */
+export function transcriptEntry(event: TranscriptEvent) {
   if (event.type !== 'user/message' && event.type !== 'tool/result' && event.type !== 'assistant/message') return undefined
-  const message = event.type === 'user/message' ? event.data : event.data.message
-  return { type: event.type, message: { role: message.role, content: message.content.filter(block => block.type !== 'reasoning') } }
+  const data = recordOf(event.data)
+  const message = event.type === 'user/message' ? data : recordOf(data?.message)
+  if (message === undefined || typeof message.role !== 'string' || !Array.isArray(message.content)) return undefined
+  const content = message.content.filter(isTranscriptBlock).filter(block => block.type !== 'reasoning')
+  return { type: event.type, message: { role: message.role, content } }
 }

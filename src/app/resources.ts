@@ -1,4 +1,5 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
+import type { SessionEventEntry } from '@deepseek-ai/dsh-api-session-controller'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/dsh.ts'
@@ -111,8 +112,29 @@ async function sourcePage(read: Read, source: string, fetch: () => Promise<unkno
 const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
-async function transcript(host: ResourceHost, ticketId: string) {
-  return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
+/** Message budget for one transcript page; the reader walks older pages until the history starts. */
+const TRANSCRIPT_PAGE = 400
+/** Bound on one transcript read when the route carries no caller signal. */
+const TRANSCRIPT_TIMEOUT_MS = 30_000
+
+/**
+ * Read a worker Session's transcript, oldest record first.
+ * The history API returns message-aligned backward pages, so the reader follows its cursor until no older record remains.
+ */
+async function transcript(host: ResourceHost, ticketId: string, signal?: AbortSignal) {
+  const address = { kind: 'session', sessionId: workerSessionId(ticketId) as SessionId } as const
+  const lifetime = signal ?? AbortSignal.timeout(TRANSCRIPT_TIMEOUT_MS)
+  const records: SessionEventEntry[] = []
+  let beforeSeq: number | undefined
+  for (;;) {
+    const page = await host.context.sessionController.events({
+      address, maxMessages: TRANSCRIPT_PAGE, ...beforeSeq === undefined ? {} : { beforeSeq },
+    }, lifetime)
+    records.unshift(...page.records)
+    if (!page.hasMore) return records
+    if (page.records.length === 0 || page.cursor === beforeSeq) throw new Error('The transcript history did not advance')
+    beforeSeq = page.cursor
+  }
 }
 
 const ROUTES: readonly Route[] = [
@@ -189,13 +211,13 @@ const ROUTES: readonly Route[] = [
     return text(read, body)
   }],
   ['models', async read => {
-    const host = main(read), catalog = await host.context.sessionController.modelCatalog(), settings = host.store.settings()
+    const host = main(read), catalog = await host.context.modelController.catalog(), settings = host.store.settings()
     const roles = { orchestrator: settings.eval.model, worker: settings.executor.model }
     return { default: catalog.default, roles, failures: catalog.failures,
       providers: catalog.groups.map(group => ({ id: group.id, name: group.name, count: group.models.length, read: `models/${group.id}` })) }
   }],
   ['models/', async read => {
-    const models = (await main(read).context.sessionController.modelCatalog()).groups.find(group => group.id === read.rest)?.models
+    const models = (await main(read).context.modelController.catalog()).groups.find(group => group.id === read.rest)?.models
     if (!models) throw new Error('Unknown model provider')
     return list(read, (offset, count) => models.slice(offset, offset + count))
   }],
@@ -269,8 +291,8 @@ const ROUTES: readonly Route[] = [
       if (message === undefined) throw new Error('Unknown ticket input')
       body = message
     } else if (section === 'message' && part && /^\d+$/.test(part)) {
-      const event = (await transcript(host, id))[Number(part)]
-      const entry = event && transcriptEntry(event)
+      const record = (await transcript(host, id, signal))[Number(part)]
+      const entry = record && transcriptEntry(record.event)
       if (!entry) throw new Error('Unknown transcript entry')
       body = JSON.stringify(entry)
     } else if (section === 'report' && part) {
@@ -281,8 +303,8 @@ const ROUTES: readonly Route[] = [
     else if (section === 'assignment') body = ticket.execution?.assignment ?? ''
     else if (section === 'result') body = latestReport(ticket)?.summary ?? ''
     else if (section === 'transcript') {
-      body = (await transcript(host, id)).flatMap((event, index) => {
-        const entry = transcriptEntry(event)
+      body = (await transcript(host, id, signal)).flatMap((record, index) => {
+        const entry = transcriptEntry(record.event)
         const said = entry?.message.content.map(block => block.type === 'text' ? block.text : `[${block.type}]`).join(' ') ?? ''
         return entry ? [{ type: entry.type, preview: preview(said).slice(0, 80), chars: JSON.stringify(entry).length,
           read: `ticket/${id}/message/${index}` }] : []
